@@ -64,48 +64,61 @@ flowchart TD
 
 ## 3. Deep Dive into Database & Memory Code
 
-### Tier 1: LRU Eviction Cap (Eliminating Prompt Bloat with Timestamps)
+### Tier 1: Hybrid Relevance-Aware & LRU Retrieval (OpenRouter `intfloat/multilingual-e5-large`)
 
-Instead of pulling all facts into context, we apply the **Least Recently Used (LRU)** principle:
+Instead of pulling all facts or relying purely on timestamps, we compute a **Hybrid Score** combining semantic relevance to the current user message and temporal recency:
 
-1. Add a `last_used_at` column in SQLite.
-2. Query only the **Top N (e.g., 30 Facts)** ordered by the most recent `last_used_at`.
-3. Whenever facts are loaded into the System Prompt, immediately update `last_used_at = now()` for that active subset.
+$$\text{Score} = \alpha \cdot \text{Recency} + \beta \cdot \text{Similarity}$$
+
+1. Add `embedding` (OpenRouter `intfloat/multilingual-e5-large`) and `last_used_at` columns in SQLite.
+2. When a user sends a message, embed the query (`query: <message>`) and calculate cosine similarity against stored fact embeddings (`passage: <fact>`).
+3. Select the **Top N (e.g., 30 Facts)** with highest hybrid score and update `last_used_at = now()` **only** for those selected facts.
 
 #### Code example (Tier 1 Implementation):
 
 ```python
-MEMORY_FACT_LIMIT = 30  # Maximum cap for facts injected into the System Prompt
+MEMORY_FACT_LIMIT = 30  # Cap for facts injected into System Prompt
 
-def load_all_memory(limit=MEMORY_FACT_LIMIT):
+def load_relevant_memory(current_message, limit=MEMORY_FACT_LIMIT, alpha=0.3, beta=0.7):
     """
-    Fetches only the most recently used facts (LRU Hot Set) up to the limit
-    to maintain a constant O(1) System Prompt size.
+    Hybrid Memory Retrieval: Score = alpha * Recency + beta * Similarity
+    Uses OpenRouter 'intfloat/multilingual-e5-large' embeddings.
     """
     conn = get_connection()
     cur = conn.cursor()
-    
-    # 1. Select only the top N items ordered by recent usage
-    cur.execute(
-        "SELECT id, fact_text FROM memory ORDER BY last_used_at DESC LIMIT ?",
-        (limit,)
-    )
+    cur.execute("SELECT id, fact_text, embedding, last_used_at FROM memory WHERE embedding IS NOT NULL")
     rows = cur.fetchall()
 
-    # 2. Refresh last_used_at to keep these items in the Hot Set
-    if rows:
-        now = datetime.now().isoformat()
-        cur.executemany(
-            "UPDATE memory SET last_used_at = ? WHERE id = ?",
-            [(now, row["id"]) for row in rows]
-        )
-        conn.commit()
+    if not rows:
+        conn.close()
+        return []
 
+    query_vec = embed_query(current_message)
+    now = datetime.now()
+
+    scored = []
+    for row in rows:
+        fact_vec = vector_from_json(row["embedding"])
+        similarity = cosine_similarity(query_vec, fact_vec)
+        recency = _recency_score(row["last_used_at"], now)
+        score = alpha * recency + beta * similarity
+        scored.append((score, row))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top = scored[:limit]
+
+    # Refresh last_used_at only for selected top-N facts
+    now_iso = now.isoformat()
+    cur.executemany(
+        "UPDATE memory SET last_used_at = ? WHERE id = ?",
+        [(now_iso, item[1]["id"]) for item in top]
+    )
+    conn.commit()
     conn.close()
-    return [row["fact_text"] for row in rows]
+    return [item[1]["fact_text"] for item in top]
 ```
 
-> **Key Advantage:** The System Prompt token cost is **capped at $ O(1) $**, regardless of how many years the user interacts with the AI or how many thousands of facts accumulate in the database!
+> **Key Advantage:** System Prompt token cost is **capped at $ O(1) $**, while ensuring facts relevant to the current conversation turn are dynamically retrieved even if they haven't been accessed in a long time.
 
 ---
 
@@ -225,6 +238,57 @@ Key Observations:
 
 ---
 
+## 6. Architectural Limitations & Improvement Roadmap
+
+While the initial 2-Tier strategy effectively solves prompt token bloat, real-world deployment reveals several critical limitations that need to be addressed for production robustness:
+
+### 1. Relevance-Aware Retrieval vs. Recency-Only Eviction (Most Critical)
+* **Limitation:** Pulling facts based solely on `last_used_at` timestamps ignores whether a fact is relevant to the current conversation turn.
+* **Roadmap:** Implement **Hybrid Retrieval** ($\text{Score} = \alpha \cdot \text{Recency} + \beta \cdot \text{Similarity}$) by generating query embeddings and comparing cosine similarity against stored fact vectors.
+
+### 2. Semantic Fact Deduplication vs. Character Matching
+* **Limitation:** String Edit Distance (`difflib`) fails on semantic negation (e.g. `"User likes React"` vs `"User no longer likes React"` share high text similarity, causing incorrect deduplication).
+* **Roadmap:** Shift to LLM-driven compaction actions (`ADD`, `SUPERSEDE`, `SKIP`) by passing existing memory context into the prompt so the LLM flags replacements directly.
+
+### 3. Soft Delete & Audit Trail vs. Direct Deletion
+* **Limitation:** `replace_all_memory()` uses hard deletes (`DELETE FROM memory`), risking permanent data loss if LLM consolidation hallucinates or returns invalid JSON.
+* **Roadmap:** Archive snapshots to a `memory_history` table before deletion to preserve traceability and allow rollback.
+
+### 4. Concurrency & Transaction Control
+* **Limitation:** Multi-session write operations can cause race conditions or `database is locked` errors during background consolidation.
+* **Roadmap:** Enable SQLite WAL mode (`PRAGMA journal_mode = WAL`) and wrap consolidation read-writes inside atomic `BEGIN IMMEDIATE` transactions.
+
+### 5. Pinned Facts Support
+* **Limitation:** Critical static information (such as user identity or safety constraints) risks being evicted or merged during periodic consolidation.
+* **Roadmap:** Add a `pinned` boolean flag in schema to ensure critical facts are always retrieved first and protected from consolidation merging.
+
+### 6. Error Visibility in Parsing
+* **Limitation:** `_parse_compaction_response()` silently falls back to empty facts when LLM output formats are malformed, hiding data loss.
+* **Roadmap:** Add explicit warning logs when response parsing fails so malformed LLM responses are immediately diagnosable.
+
+---
+
+## Version 0.2.0 Updates: Production Hardening & Architecture Enhancements
+
+In the latest **v0.2.0 update**, we addressed these limitations with core production-grade enhancements:
+
+### 1. LLM-Driven Fact Deduplication & Superseding (ADD / SUPERSEDE / SKIP)
+* Existing facts are passed directly into the LLM Compaction prompt, allowing structured JSON actions: `ADD`, `SUPERSEDE`, and `SKIP`.
+
+### 2. Soft Delete & Audit Trail (`memory_history` Table)
+* All superseded or consolidated facts are snapshot-archived into `memory_history` before deletion.
+
+### 3. Production Safety Guardrails
+* Added a `min_retention_ratio` guardrail to abort consolidation if total memory unexpectedly drops by **>50%**.
+
+### Automated Test Suite
+Run the comprehensive test suite covering all modules and new features:
+```bash
+uv run python test_all_functions.py
+```
+
+---
+
 ## Applying This to Your Projects
 
 You can adapt this pattern for your AI Agents or LLM frameworks:
@@ -232,4 +296,5 @@ You can adapt this pattern for your AI Agents or LLM frameworks:
 2. **Cap retrieved facts** injected into System Prompts using LRU retrieval.
 3. **Trigger background LLM consolidation** when DB entry thresholds are crossed.
 
----
+
+
