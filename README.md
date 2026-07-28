@@ -28,7 +28,7 @@ This seems fine initially... but after 1–2 months of active use, accumulated f
 
 ### Consequences:
 1. **Unbounded System Prompt Size**: On every conversation turn, all 500 facts are loaded into the System Prompt.
-2. **Exponential Token Costs**: API costs scale linearly ($ O(n) $) with total facts.
+2. **Exponential Token Costs**: API costs scale linearly O(n) with total facts.
 3. **Latency & Response Slowdowns**: The LLM must process an unnecessarily long context.
 4. **Stale & Contradictory Facts**: Contradictions accumulate in memory:
    - Fact #02: `"User prefers React for frontend"`
@@ -68,7 +68,7 @@ flowchart TD
 
 Instead of pulling all facts or relying purely on timestamps, we compute a **Hybrid Score** combining semantic relevance to the current user message and temporal recency:
 
-$$\text{Score} = \alpha \cdot \text{Recency} + \beta \cdot \text{Similarity}$$
+\text{Score} = \alpha \cdot \text{Recency} + \beta \cdot \text{Similarity}
 
 1. Add `embedding` (OpenRouter `intfloat/multilingual-e5-large`) and `last_used_at` columns in SQLite.
 2. When a user sends a message, embed the query (`query: <message>`) and calculate cosine similarity against stored fact embeddings (`passage: <fact>`).
@@ -118,7 +118,7 @@ def load_relevant_memory(current_message, limit=MEMORY_FACT_LIMIT, alpha=0.3, be
     return [item[1]["fact_text"] for item in top]
 ```
 
-> **Key Advantage:** System Prompt token cost is **capped at $ O(1) $**, while ensuring facts relevant to the current conversation turn are dynamically retrieved even if they haven't been accessed in a long time.
+> **Key Advantage:** System Prompt token cost is **capped at  O(1) **, while ensuring facts relevant to the current conversation turn are dynamically retrieved even if they haven't been accessed in a long time.
 
 ---
 
@@ -231,7 +231,7 @@ Key Observations:
 
 | Metric / Dimension | Naive Memory System | 2-Tier Memory Strategy (Our Approach) |
 | :--- | :--- | :--- |
-| **System Prompt Size** | Grows continuously ($ O(n) $) | **Constant $ O(1) $** (Capped at 30 items) |
+| **System Prompt Size** | Grows continuously O(n) | **Constant O(1)** (Capped at 30 items) |
 | **Token Cost / Turn** | Increases over time | **Predictable and constant** |
 | **Data Accuracy** | Duplications & contradictions accumulate | Facts are continually updated, merged, & superseded |
 | **Response Latency** | Degrades over time | **Consistently fast** |
@@ -244,7 +244,7 @@ While the initial 2-Tier strategy effectively solves prompt token bloat, real-wo
 
 ### 1. Relevance-Aware Retrieval vs. Recency-Only Eviction (Most Critical)
 * **Limitation:** Pulling facts based solely on `last_used_at` timestamps ignores whether a fact is relevant to the current conversation turn.
-* **Roadmap:** Implement **Hybrid Retrieval** ($\text{Score} = \alpha \cdot \text{Recency} + \beta \cdot \text{Similarity}$) by generating query embeddings and comparing cosine similarity against stored fact vectors.
+* **Roadmap:** Implement **Hybrid Retrieval** (\text{Score} = \alpha \cdot \text{Recency} + \beta \cdot \text{Similarity}) by generating query embeddings and comparing cosine similarity against stored fact vectors.
 
 ### 2. Semantic Fact Deduplication vs. Character Matching
 * **Limitation:** String Edit Distance (`difflib`) fails on semantic negation (e.g. `"User likes React"` vs `"User no longer likes React"` share high text similarity, causing incorrect deduplication).
